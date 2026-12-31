@@ -12,6 +12,7 @@ capabilities = [
     "network_access",
     "publish_events",
     "read_payment",
+    "call_module",
 ]
 
 # CI fills url/sha256 on release — root `blvm-mesh` binary; see `modules/*/module.toml` for workspace members.

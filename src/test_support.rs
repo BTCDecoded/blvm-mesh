@@ -56,6 +56,8 @@ pub struct TestNodeAPI {
     wire: Option<(Arc<WireHub>, String)>,
     /// Captured outbound mesh sends (peer_addr, bytes) when `wire` is unset.
     pub outbox: OutboxType,
+    /// Optional `call_module` response for payment-module tests.
+    pub payment_module_response: Option<Vec<u8>>,
 }
 
 impl Default for TestNodeAPI {
@@ -63,6 +65,7 @@ impl Default for TestNodeAPI {
         Self {
             wire: None,
             outbox: Arc::new(std::sync::Mutex::new(Vec::new())),
+            payment_module_response: None,
         }
     }
 }
@@ -72,6 +75,15 @@ impl TestNodeAPI {
         Self {
             wire: Some((hub, local_addr.into())),
             outbox: Arc::new(std::sync::Mutex::new(Vec::new())),
+            payment_module_response: None,
+        }
+    }
+
+    pub fn with_payment_module_response(response: Vec<u8>) -> Self {
+        Self {
+            wire: None,
+            outbox: Arc::new(std::sync::Mutex::new(Vec::new())),
+            payment_module_response: Some(response),
         }
     }
 
@@ -249,7 +261,7 @@ impl NodeAPI for TestNodeAPI {
         _: &str,
         _: Vec<u8>,
     ) -> Result<Vec<u8>, ModuleError> {
-        Ok(Vec::new())
+        Ok(self.payment_module_response.clone().unwrap_or_default())
     }
     async fn register_module_api(&self, _: Arc<dyn ModuleAPI>) -> Result<(), ModuleError> {
         Ok(())

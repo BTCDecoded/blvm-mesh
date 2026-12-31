@@ -62,7 +62,9 @@ jobs:
   quality:
     name: Quality (fmt, clippy, test)
     needs: setup
-    runs-on: [self-hosted, Linux, X64, builds]
+    # Cache lives under /mnt/data. thoth-builds has the builds label and
+    # cannot create that directory.
+    runs-on: [self-hosted, Linux, X64, rust]
     if: |
       (github.event_name != 'push' || github.event.head_commit == null ||
        (!contains(github.event.head_commit.message, '[skip ci]') &&
@@ -146,7 +148,8 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
-            runs_on: [self-hosted, Linux, X64, builds]
+            # Same /mnt/data cache root as Quality.
+            runs_on: [self-hosted, Linux, X64, rust]
             use_cross: false
           - target: aarch64-unknown-linux-gnu
             # thoth-builds has the builds label; its cross image then links with

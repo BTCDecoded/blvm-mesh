@@ -66,13 +66,20 @@ impl PaymentVerifier {
             #[cfg(feature = "ctv")]
             PaymentProof::InstantSettlement {
                 covenant_proof,
-                output_index,
                 amount_sats,
                 timestamp,
+                funding_txid,
+                funding_vout,
                 ..
             } => {
-                self.verify_ctv(covenant_proof, *output_index, *amount_sats, *timestamp)
-                    .await
+                self.verify_ctv(
+                    covenant_proof,
+                    funding_txid,
+                    *funding_vout,
+                    *amount_sats,
+                    *timestamp,
+                )
+                .await
             }
         }
     }
@@ -203,10 +210,10 @@ impl PaymentVerifier {
         ))
     }
 
-    /// Verify on-chain settlement against a payment this node recorded.
+    /// Verify on-chain settlement against `blvm-payment` `getpaymentstate`.
     ///
-    /// Mempool membership is not a payment. The stock node has no payment
-    /// state, and that error fails closed.
+    /// The node `get_payment_state` method is unavailable. A missing module,
+    /// a missing grant, or a state that is not received fails closed.
     async fn verify_on_chain(
         &self,
         payment_request_id: &str,
@@ -226,39 +233,63 @@ impl PaymentVerifier {
             return Ok(VerificationResult::failure("zero amount".to_string()));
         }
 
-        let state = match self.node_api.get_payment_state(payment_request_id).await {
-            Ok(Some(state)) => state,
-            Ok(None) => {
-                return Ok(VerificationResult::failure(
-                    "no payment recorded for this request".to_string(),
-                ));
-            }
+        let params = match serde_json::to_vec(&serde_json::json!([payment_request_id])) {
+            Ok(params) => params,
             Err(e) => {
-                debug!("Payment state unavailable for {payment_request_id}: {e}");
+                return Ok(VerificationResult::failure(format!(
+                    "payment state params: {e}"
+                )));
+            }
+        };
+        let response = match self
+            .node_api
+            .call_module(Some("blvm-payment"), "getpaymentstate", params)
+            .await
+        {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                debug!("Payment module did not return state for {payment_request_id}: {e}");
                 return Ok(VerificationResult::failure(
                     "payment state unavailable".to_string(),
                 ));
             }
         };
-        if !Self::received_on_chain_status(&state.status) {
-            return Ok(VerificationResult::failure(format!(
-                "payment is not received (status {})",
-                state.status
-            )));
-        }
-        if state.amount_sats < amount_sats {
-            return Ok(VerificationResult::failure(format!(
-                "claimed amount {amount_sats} sats exceeds recorded payment {} sats",
-                state.amount_sats
-            )));
-        }
-        match state.tx_hash {
-            Some(hash) if hash == *tx_hash => {}
-            Some(_) => {
+        let state: serde_json::Value = match serde_json::from_slice(&response) {
+            Ok(value) => value,
+            Err(e) => {
+                debug!("Payment module state was not JSON for {payment_request_id}: {e}");
                 return Ok(VerificationResult::failure(
-                    "payment state tx_hash mismatch".to_string(),
+                    "payment state unavailable".to_string(),
                 ));
             }
+        };
+        let status = state.get("state").and_then(|v| v.as_str()).unwrap_or("");
+        if !Self::received_on_chain_status(status) {
+            return Ok(VerificationResult::failure(format!(
+                "payment is not received (status {status})"
+            )));
+        }
+        if let Some(recorded) = state.get("amount_sats").and_then(|v| v.as_u64())
+            && recorded < amount_sats
+        {
+            return Ok(VerificationResult::failure(format!(
+                "claimed amount {amount_sats} sats exceeds recorded payment {recorded} sats"
+            )));
+        }
+        match state.get("tx_hash").and_then(|v| v.as_str()) {
+            Some(hex) => match blvm_node::storage::hashing::hash_from_rpc_hex(hex) {
+                Ok(hash) if hash == *tx_hash => {}
+                Ok(_) => {
+                    return Ok(VerificationResult::failure(
+                        "payment state tx_hash mismatch".to_string(),
+                    ));
+                }
+                Err(_) => {
+                    return Ok(VerificationResult::failure(
+                        "payment state tx_hash mismatch".to_string(),
+                    ));
+                }
+            },
             None => {
                 return Ok(VerificationResult::failure(
                     "payment state has no transaction".to_string(),
@@ -266,8 +297,12 @@ impl PaymentVerifier {
             }
         }
 
+        let recorded_amount = state
+            .get("amount_sats")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(amount_sats);
         Ok(VerificationResult::success(
-            state.amount_sats,
+            recorded_amount,
             timestamp,
             None,
         ))
@@ -278,7 +313,8 @@ impl PaymentVerifier {
     async fn verify_ctv(
         &self,
         covenant_proof: &[u8],
-        output_index: u32,
+        funding_txid: &[u8; 32],
+        funding_vout: u32,
         amount_sats: u64,
         timestamp: u64,
     ) -> Result<VerificationResult, MeshError> {
@@ -289,100 +325,67 @@ impl PaymentVerifier {
         }
 
         debug!(
-            "Verifying CTV payment: output_index={}, amount={} sats",
-            output_index, amount_sats
+            "Verifying CTV payment: funding_vout={}, amount={} sats",
+            funding_vout, amount_sats
         );
 
-        // CTV verification via NodeAPI
-        // CTV (CheckTemplateVerify) payments are verified by checking on-chain transactions
-        // This verifier checks CTV payment proofs that reference on-chain transactions
-        // This should:
-        // 1. Deserialize CovenantProof from bytes
-        // 2. Verify template hash matches expected structure
-        // 3. Verify output amount matches
-        // 4. Check if transaction is in mempool or confirmed
-        // 5. Verify merkle proof (if provided)
-
-        // Deserialize covenant proof
-        if covenant_proof.is_empty() {
+        let proof: blvm_protocol::payment::CovenantProof =
+            match bincode::deserialize(covenant_proof) {
+                Ok(proof) => proof,
+                Err(_) => {
+                    return Ok(VerificationResult::failure(
+                        "covenant proof is not a funded CTV output".to_string(),
+                    ));
+                }
+            };
+        if proof.payment_request_id.is_empty() {
             return Ok(VerificationResult::failure(
-                "Empty CTV covenant proof".to_string(),
+                "missing local request".to_string(),
             ));
         }
-        if covenant_proof.len() > crate::packet::MAX_BINCODE_PAYLOAD_SIZE {
-            return Ok(VerificationResult::failure(format!(
-                "Covenant proof too large: {} bytes (max: {} bytes)",
-                covenant_proof.len(),
-                crate::packet::MAX_BINCODE_PAYLOAD_SIZE
-            )));
-        }
 
-        // Deserialize CovenantProof from bytes
-        use blvm_node::payment::covenant::CovenantProof;
-        let proof: CovenantProof = match bincode::deserialize(covenant_proof) {
-            Ok(p) => p,
+        let txid_hex = blvm_node::storage::hashing::hash_to_rpc_hex(funding_txid);
+        let params = match serde_json::to_vec(&serde_json::json!([
+            proof.payment_request_id,
+            txid_hex,
+            funding_vout
+        ])) {
+            Ok(params) => params,
             Err(e) => {
-                warn!("Failed to deserialize CTV covenant proof: {}", e);
                 return Ok(VerificationResult::failure(format!(
-                    "Invalid CTV covenant proof format: {}",
-                    e
+                    "verifycovenantproof params: {e}"
                 )));
             }
         };
-
-        // Verify output amount matches
-        // Check if the proof's transaction template has an output matching the expected amount
-        let expected_amount = amount_sats;
-        let mut found_matching_output = false;
-
-        for output in &proof.transaction_template.outputs {
-            if output.value == expected_amount {
-                found_matching_output = true;
-                break;
-            }
-        }
-
-        if !found_matching_output {
-            warn!(
-                "CTV proof output amount mismatch: expected {} sats",
-                expected_amount
-            );
-            return Ok(VerificationResult::failure(
-                "CTV covenant proof output amount does not match expected amount".to_string(),
-            ));
-        }
-
-        // Verify template hash and output structure via the public covenant API.
-        use blvm_node::payment::covenant::CovenantEngine;
-        use blvm_protocol::payment::PaymentOutput;
-        let covenant_engine = CovenantEngine::new();
-        let expected_outputs: Vec<PaymentOutput> = proof
-            .transaction_template
-            .outputs
-            .iter()
-            .map(|o| PaymentOutput {
-                amount: Some(o.value),
-                script: o.script_pubkey.clone(),
-            })
-            .collect();
-        match covenant_engine.verify_covenant_proof(&proof, &expected_outputs) {
-            Ok(true) => {}
-            Ok(false) => {
-                warn!("CTV covenant proof verification failed");
+        let response = match self
+            .node_api
+            .call_module(Some("blvm-payment"), "verifycovenantproof", params)
+            .await
+        {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                debug!("Payment module did not verify covenant: {e}");
                 return Ok(VerificationResult::failure(
-                    "CTV covenant proof template hash verification failed".to_string(),
+                    "covenant proof is not a funded CTV output".to_string(),
                 ));
             }
-            Err(e) => {
-                warn!("Failed to verify CTV covenant proof: {}", e);
-                return Ok(VerificationResult::failure(format!(
-                    "CTV template hash calculation error: {}",
-                    e
-                )));
+        };
+        let value: serde_json::Value = match serde_json::from_slice(&response) {
+            Ok(value) => value,
+            Err(_) => {
+                return Ok(VerificationResult::failure(
+                    "covenant proof is not a funded CTV output".to_string(),
+                ));
             }
+        };
+        if value.get("verified").and_then(|v| v.as_bool()) != Some(true) {
+            let reason = value
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("covenant proof is not a funded CTV output");
+            return Ok(VerificationResult::failure(reason.to_string()));
         }
 
-        debug!("CTV covenant proof verified successfully");
         Ok(VerificationResult::success(amount_sats, timestamp, None))
     }
 

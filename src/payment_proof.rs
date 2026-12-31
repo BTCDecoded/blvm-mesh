@@ -45,6 +45,10 @@ pub enum PaymentProof {
         amount_sats: u64,
         /// Proof timestamp
         timestamp: u64,
+        /// Funding transaction id of the bare CTV output
+        funding_txid: [u8; 32],
+        /// Funding output index of the bare CTV output
+        funding_vout: u32,
     },
 }
 
@@ -120,13 +124,13 @@ impl PaymentProof {
             }
             #[cfg(feature = "ctv")]
             PaymentProof::InstantSettlement {
-                covenant_proof,
-                output_index,
+                funding_txid,
+                funding_vout,
                 ..
             } => {
                 hasher.update(b"ctv");
-                hasher.update(covenant_proof);
-                hasher.update(output_index.to_le_bytes());
+                hasher.update(funding_txid);
+                hasher.update(funding_vout.to_le_bytes());
             }
         }
         hasher.finalize().into()

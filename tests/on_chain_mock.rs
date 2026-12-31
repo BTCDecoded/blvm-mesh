@@ -247,6 +247,29 @@ impl NodeAPI for OnChainMockNode {
         method: &str,
         params: Vec<u8>,
     ) -> Result<Vec<u8>, ModuleError> {
+        if m == Some("blvm-payment") && method == "getpaymentstate" {
+            let params: serde_json::Value = serde_json::from_slice(&params).unwrap_or_default();
+            let payment_id = params
+                .get(0)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let Some(state) = self.payments.lock().unwrap().get(&payment_id).cloned() else {
+                return Err(ModuleError::OperationError(format!(
+                    "payment request {payment_id} not found"
+                )));
+            };
+            let mut body = serde_json::json!({
+                "state": state.status,
+                "request_id": state.payment_id,
+                "amount_sats": state.amount_sats,
+            });
+            if let Some(hash) = state.tx_hash {
+                body["tx_hash"] =
+                    serde_json::json!(blvm_node::storage::hashing::hash_to_rpc_hex(&hash));
+            }
+            return Ok(serde_json::to_vec(&body).unwrap_or_default());
+        }
         if m == Some("blvm-lightning") && method == "verify_payment" {
             let amount_msats = *self.lightning_msats.lock().unwrap();
             let body = match amount_msats {
